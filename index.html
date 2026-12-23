@@ -41,6 +41,7 @@ select{font-size:16px;padding:6px}
   <label for="hand">Schlaghand</label>
   <select id="hand"><option value="16">rechts</option><option value="15">links</option></select>
 </div>
+<div class="row"><button id="table">Tischhöhe antippen</button></div>
 <div class="row">
   <button id="m0">Ausholen</button>
   <button id="m1">Treffpunkt</button>
@@ -59,7 +60,7 @@ const BASE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
 const MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task';
 const BONES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
 
-let lastPts = null, marks = [], last = null, detector = null, box = null, frame = 0, wanted = null, busy = false;
+let tableY = null, pickTable = false, lastPts = null, marks = [], last = null, detector = null, box = null, frame = 0, wanted = null, busy = false;
 const say = t => $('status').textContent = t;
 
 try {
@@ -78,7 +79,7 @@ $('file').onchange = e => {
   const f = e.target.files[0];
   if (!f) return;
   if (video.src) URL.revokeObjectURL(video.src);
-  box = null; last = null; frame = 0; resetMarks();
+  box = null; last = null; frame = 0; tableY = null; pickTable = false; $('table').textContent = 'Tischhöhe antippen'; resetMarks();
   video.src = URL.createObjectURL(f);
   video.load();
 };
@@ -100,10 +101,16 @@ for (const [id, step] of [['b5',-5],['b1',-1],['f1',1],['f5',5]]) {
 
 view.onclick = e => {
   if (!video.videoWidth || busy) return;
-  resetMarks();
   const r = view.getBoundingClientRect();
   const x = (e.clientX - r.left) / r.width * view.width;
   const y = (e.clientY - r.top) / r.height * view.height;
+  if (pickTable) {
+    pickTable = false; tableY = y;
+    $('table').textContent = 'Tischhöhe gesetzt (neu antippen)';
+    $('result').textContent = '';
+    return show(frame);
+  }
+  resetMarks();
   const size = Math.max(view.width, view.height) * 0.4;
   box = { x: x - size / 2, y: y - size / 2, size };
   last = { x, y, h: null, n: frame };
@@ -135,6 +142,10 @@ async function show(n) {
 function draw() {
   lastPts = null;
   ctx.drawImage(video, 0, 0, view.width, view.height);
+  if (tableY !== null) {
+    ctx.lineWidth = Math.max(2, view.width / 500); ctx.strokeStyle = '#00d5ff';
+    ctx.beginPath(); ctx.moveTo(0, tableY); ctx.lineTo(view.width, tableY); ctx.stroke();
+  }
   const info = 'Bild ' + (frame + 1) + '. ';
   if (!detector) return;
   if (!box) return say(info + 'Tippe auf den Oberkörper des Spielers.');
@@ -199,6 +210,12 @@ function draw() {
   }
 }
 
+$('table').onclick = () => {
+  if (!video.videoWidth || busy) return;
+  pickTable = true;
+  say('Tippe jetzt im Bild auf die Tischkante, möglichst nah beim Spieler.');
+};
+
 const NAMES = ['Ausholen', 'Treffpunkt', 'Ende'];
 function resetMarks() {
   marks = [];
@@ -245,51 +262,100 @@ $('run').onclick = async () => {
 };
 
 function report(data, a, t, e) {
-  const hand = Number($('hand').value);
+  const hand = Number($('hand').value);          // 16 rechts, 15 links
+  const shoulder = hand - 4, elbow = hand - 2;   // gleiche Körperseite
   const hipOk = p => p[23].ok && p[24].ok;
-  const torsos = [...data.values()].filter(hipOk)
+  const torsos = [...data.values()].filter(p => hipOk(p) && p[11].ok && p[12].ok)
     .map(p => Math.hypot(p[11].x + p[12].x - p[23].x - p[24].x, p[11].y + p[12].y - p[23].y - p[24].y) / 2)
     .sort((x, y) => x - y);
   const torso = torsos[Math.floor(torsos.length / 2)];
-  const lines = [data.size + ' von ' + (e - a + 1) + ' Bildern mit Skelett.'];
+  // Markiertes Bild, notfalls ein Nachbarbild
+  const near = (n, ok) => {
+    for (const d of [0, -1, 1, -2, 2]) {
+      const p = data.get(n + d);
+      if (p && ok(p)) return p;
+    }
+  };
+  const hipY = p => (p[23].y + p[24].y) / 2;
 
+  const h0 = near(a, hipOk), h1 = near(t, hipOk);
+  const rise = torso && h0 && h1 ? (hipY(h0) - hipY(h1)) / torso : null;
+  const back = near(a, p => p[hand].ok && p[shoulder].ok);
+  const handHigh = back && back[hand].y < back[shoulder].y;
+  const doubt = handHigh || (rise !== null && Math.abs(rise) > 0.25);
+
+  const out = [], todo = [];
+  const add = text => out.push(['p', text]);
+  const head = text => out.push(['h3', text]);
+  add(data.size + ' von ' + (e - a + 1) + ' Bildern mit Skelett.');
+  if (doubt) add('Achtung: Das Ausholbild wirkt falsch (' +
+    (handHigh ? 'die Schlaghand ist dort über der Schulter' : 'die Hüfte bewegt sich danach ungewöhnlich stark') +
+    '). Wähle das Bild, in dem die Hand am weitesten hinten ist, und prüfe neu.');
+
+  head('1. Ausholen');
+  // Tiefster Punkt der Schlaghand zwischen Ausholen und Treffpunkt
+  let low = null, lowSeen = 0;
+  for (let n = a; n <= t; n++) {
+    const p = data.get(n);
+    if (!p || !p[hand].ok) continue;
+    lowSeen++;
+    if (!low || p[hand].y > low.p[hand].y) low = { n, p };
+  }
+  if (tableY === null) add('Ausholtiefe: nicht beurteilbar. Tippe zuerst die Tischhöhe an.');
+  else if (!torso || lowSeen < (t - a + 1) * 0.7) add('Ausholtiefe: nicht beurteilbar, die Schlaghand fehlt in zu vielen Bildern.');
+  else {
+    const below = (low.p[hand].y - tableY) / torso;
+    if (below > 0.15) {
+      add('Ausholtiefe: Hand unter Tischhöhe (Bild ' + (low.n + 1) + '). Gegen Überschnitt weniger tief ausholen. Quelle: Raab (Leitbild).');
+      todo.push('Weniger tief ausholen.');
+    } else if (below < -0.05) add('Ausholtiefe: Hand bleibt über Tischhöhe. Passt zum Leitbild (Raab).');
+    else add('Ausholtiefe: knapp an der Tischhöhe, nicht eindeutig.');
+  }
+  if (doubt || !back || !back[elbow].ok) add('Armstreckung: nicht beurteilbar.');
+  else {
+    const v = i => [back[i].x - back[elbow].x, back[i].y - back[elbow].y];
+    const [ax, ay] = v(shoulder), [bx, by] = v(hand);
+    const angle = Math.round(Math.abs(Math.atan2(ax * by - ay * bx, ax * bx + ay * by)) * 180 / Math.PI);
+    add('Armstreckung: Ellbogenwinkel im Bild ' + angle + '° (180° wäre gestreckt). Nur Messwert, die Quellen nennen keine Gradzahl.');
+  }
+
+  head('2. Treffpunkt');
+  if (doubt || rise === null) add('Hüfte: nicht beurteilbar.');
+  else add('Hüfte: ' + (rise >= 0 ? 'steigt' : 'sinkt') + ' vom Ausholen bis zum Treffpunkt um ' +
+    Math.abs(Math.round(rise * 100)) + ' % der Rumpflänge. Nur Messwert, für diesen Schlag nennen die Quellen keine Grenze.');
+
+  head('3. Ausschwung');
   // Höchster Punkt der Schlaghand nach dem Treffpunkt
   let top = null, seen = 0;
   for (let n = t; n <= e; n++) {
     const p = data.get(n);
-    if (!p || !p[hand].ok) continue;
+    if (!p || !p[hand].ok || !p[shoulder].ok || !p[2].ok || !p[5].ok) continue;
     seen++;
     if (!top || p[hand].y < top.p[hand].y) top = { n, p };
   }
-  if (!torso || seen < (e - t + 1) * 0.7) {
-    lines.push('Schlaghand: nicht beurteilbar, im Ausschwung fehlen zu viele Bilder.');
-  } else {
+  if (!torso || seen < (e - t + 1) * 0.7) add('Schwungende: nicht beurteilbar, im Ausschwung fehlen zu viele Bilder.');
+  else {
     const forehead = (top.p[2].y + top.p[5].y) / 2 - 0.12 * torso;
     const over = (forehead - top.p[hand].y) / torso;
-    lines.push('Schlaghand: ' + (over > 0.15
-      ? 'deutlich über der Stirn. Führe den Schwung flacher nach vorne.'
-      : 'höchstens etwa Stirnhöhe. Kriterium erfüllt.') + ' (höchster Punkt in Bild ' + (top.n + 1) + ')');
+    const where = ' (höchster Punkt in Bild ' + (top.n + 1) + ')';
+    if (over > 0.15) {
+      add('Schwungende: deutlich über der Stirn' + where + '. Schwung flacher nach vorne. Quelle: dein Kriterium.');
+      todo.push('Schwung flacher nach vorne führen.');
+    } else if (top.p[hand].y > top.p[shoulder].y) {
+      add('Schwungende: unter Schulterhöhe' + where + '. Ein Ende auf Brusthöhe gilt als Fehler. Quelle: Winterboer.');
+      todo.push('Schwung bis Richtung Stirn durchziehen.');
+    } else if (over >= -0.25) add('Schwungende: etwa Stirnhöhe' + where + '. Kriterium erfüllt.');
+    else add('Schwungende: zwischen Schulter und Stirn' + where + ', nicht eindeutig.');
   }
 
-  // Hüfte: Ausholen gegen Treffpunkt, notfalls aus einem Nachbarbild
-  const near = n => {
-    for (const d of [0, -1, 1, -2, 2]) {
-      const p = data.get(n + d);
-      if (p && hipOk(p)) return { y: (p[23].y + p[24].y) / 2, guess: d !== 0 };
-    }
-  };
-  const h0 = near(a), h1 = near(t);
-  if (!torso || !h0 || !h1) {
-    lines.push('Hüfte: nicht beurteilbar.');
-  } else {
-    const rise = (h0.y - h1.y) / torso;
-    lines.push('Hüfte: steigt bis zum Treffpunkt um ' + Math.round(rise * 100) + ' % der Rumpflänge. ' +
-      (rise > 0.1 ? 'Du richtest dich auf, bleib tiefer.' : 'Du bleibst tief. Kriterium erfüllt.') +
-      (h0.guess || h1.guess ? ' (aus Nachbarbild geschätzt)' : ''));
+  if (todo.length) {
+    head('Zuerst daran arbeiten');
+    add(todo[0] + ' Immer nur einen Fehler, den frühesten im Ablauf zuerst (Winterboer).');
   }
-  lines.push('Grobe Messung aus einer Kamera. Die Grenzwerte sind vorläufig.');
-  $('result').replaceChildren(...lines.map(l => Object.assign(document.createElement('p'), { textContent: l })));
+  add('Grobe Messung aus einer Kamera. Gemessen wird das Handgelenk, nicht der Schläger. Die Zahlengrenzen sind vorläufig und stammen nicht aus den Quellen.');
+  $('result').replaceChildren(...out.map(([tag, text]) => Object.assign(document.createElement(tag), { textContent: text })));
 }
 </script>
 </body>
 </html>
+ 
