@@ -44,14 +44,14 @@ const BASE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
 const MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
 const BONES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
 
-let detector = null, box = null, frame = 0, wanted = null, busy = false;
+let last = null, detector = null, box = null, frame = 0, wanted = null, busy = false;
 const say = t => $('status').textContent = t;
 
 try {
   const { FilesetResolver, PoseLandmarker } = await import(BASE + '/vision_bundle.mjs');
   const files = await FilesetResolver.forVisionTasks(BASE + '/wasm');
   detector = await PoseLandmarker.createFromOptions(files, {
-    baseOptions: { modelAssetPath: MODEL }, runningMode: 'IMAGE', numPoses: 1
+    baseOptions: { modelAssetPath: MODEL }, runningMode: 'IMAGE', numPoses: 4
   });
   say('Bereit. Wähle ein Video.');
   if (video.readyState >= 2) show(frame);
@@ -63,7 +63,7 @@ $('file').onchange = e => {
   const f = e.target.files[0];
   if (!f) return;
   if (video.src) URL.revokeObjectURL(video.src);
-  box = null; frame = 0;
+  box = null; last = null; frame = 0;
   video.src = URL.createObjectURL(f);
   video.load();
 };
@@ -90,6 +90,7 @@ view.onclick = e => {
   const y = (e.clientY - r.top) / r.height * view.height;
   const size = Math.max(view.width, view.height) * 0.4;
   box = { x: x - size / 2, y: y - size / 2, size };
+  last = { x, y, h: null, n: frame };
   show(frame);
 };
 
@@ -125,8 +126,26 @@ function draw() {
   cctx.fillRect(0, 0, 640, 640);
   const k = 640 / box.size;
   cctx.drawImage(video, -box.x * k, -box.y * k, view.width * k, view.height * k);
-  const pose = detector.detect(crop).landmarks[0];
-  if (!pose) return say(info + 'Niemand erkannt. Tippe den Spieler neu an.');
+  // Von allen erkannten Personen nur die nehmen, die zum gemerkten Spieler passt
+  let pose = null, match = null, best = Infinity;
+  for (const cand of detector.detect(crop).landmarks) {
+    const mid = (a, b) => ({
+      x: box.x + (cand[a].x + cand[b].x) / 2 * box.size,
+      y: box.y + (cand[a].y + cand[b].y) / 2 * box.size
+    });
+    const s = mid(11, 12), hip = mid(23, 24);
+    const c = { x: (s.x + hip.x) / 2, y: (s.y + hip.y) / 2, h: Math.hypot(s.x - hip.x, s.y - hip.y), n: frame };
+    const dist = Math.hypot(c.x - last.x, c.y - last.y);
+    const gap = Math.min(Math.abs(frame - last.n), 15);
+    const limit = last.h ? last.h * (0.7 + 0.08 * gap) : box.size * 0.3;
+    const ratio = last.h ? c.h / last.h : 1;
+    if (dist > limit || ratio < 0.65 || ratio > 1.5) continue;
+    const score = dist / limit + Math.abs(1 - ratio);
+    if (score < best) { best = score; pose = cand; match = c; }
+  }
+  if (!pose) return say(info + 'Dein Spieler wurde hier nicht sicher erkannt.');
+  if (last.h) match.h = 0.7 * last.h + 0.3 * match.h;
+  last = match;
 
   const pts = pose.map(p => ({
     x: box.x + p.x * box.size, y: box.y + p.y * box.size, ok: (p.visibility ?? 1) > 0.5
@@ -156,4 +175,3 @@ function draw() {
 </script>
 </body>
 </html>
- 
