@@ -9,6 +9,8 @@
 @media (prefers-color-scheme:dark){:root{--bg:#0f1c27;--fg:#e8eef2;--acc:#ff6b5e;--line:#34495a}}
 body{margin:0;padding:12px;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,sans-serif}
 h1{font-size:20px;margin:0 0 8px}
+h2{font-size:18px;margin:20px 0 4px}
+#result p{border-left:4px solid var(--line);padding-left:8px}
 canvas{display:block;max-width:100%;max-height:65vh;margin:8px auto;touch-action:manipulation}
 .row{display:flex;gap:8px;align-items:center;margin:8px 0}
 button{flex:1;padding:14px;font-size:16px;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--fg)}
@@ -33,6 +35,19 @@ select{font-size:16px;padding:6px}
   <label for="fps">Bilder pro Sekunde der Datei</label>
   <select id="fps"><option>30</option><option>60</option><option>120</option><option>240</option></select>
 </div>
+<h2>Schlag prüfen</h2>
+<p>Für den Vorhand-Topspin gegen Überschnitt. Blättere zum jeweiligen Bild und markiere es.</p>
+<div class="row">
+  <label for="hand">Schlaghand</label>
+  <select id="hand"><option value="16">rechts</option><option value="15">links</option></select>
+</div>
+<div class="row">
+  <button id="m0">Ausholen</button>
+  <button id="m1">Treffpunkt</button>
+  <button id="m2">Ende</button>
+</div>
+<div class="row"><button id="run" disabled>Schlag prüfen</button></div>
+<div id="result" role="status"></div>
 <video id="video" muted playsinline preload="auto" style="display:none"></video>
 
 <script type="module">
@@ -44,7 +59,7 @@ const BASE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
 const MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task';
 const BONES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
 
-let last = null, detector = null, box = null, frame = 0, wanted = null, busy = false;
+let lastPts = null, marks = [], last = null, detector = null, box = null, frame = 0, wanted = null, busy = false;
 const say = t => $('status').textContent = t;
 
 try {
@@ -63,7 +78,7 @@ $('file').onchange = e => {
   const f = e.target.files[0];
   if (!f) return;
   if (video.src) URL.revokeObjectURL(video.src);
-  box = null; last = null; frame = 0;
+  box = null; last = null; frame = 0; resetMarks();
   video.src = URL.createObjectURL(f);
   video.load();
 };
@@ -77,14 +92,15 @@ const fps = () => Number($('fps').value);
 function setMax() {
   $('slider').max = Math.max(0, Math.floor(video.duration * fps()) - 1);
 }
-$('fps').onchange = () => { if (video.duration) { setMax(); show(0); } };
+$('fps').onchange = () => { resetMarks(); if (video.duration) { setMax(); show(0); } };
 $('slider').oninput = e => show(Number(e.target.value));
 for (const [id, step] of [['b5',-5],['b1',-1],['f1',1],['f5',5]]) {
   $(id).onclick = () => show(frame + step);
 }
 
 view.onclick = e => {
-  if (!video.videoWidth) return;
+  if (!video.videoWidth || busy) return;
+  resetMarks();
   const r = view.getBoundingClientRect();
   const x = (e.clientX - r.left) / r.width * view.width;
   const y = (e.clientY - r.top) / r.height * view.height;
@@ -117,6 +133,7 @@ async function show(n) {
 }
 
 function draw() {
+  lastPts = null;
   ctx.drawImage(video, 0, 0, view.width, view.height);
   const info = 'Bild ' + (frame + 1) + '. ';
   if (!detector) return;
@@ -170,6 +187,8 @@ function draw() {
   }
   say(info + joints.filter(i => pts[i].ok).length + ' von 12 Gelenken erkannt.');
 
+  lastPts = pts;
+
   // Ausschnitt folgt dem Spieler
   const seen = joints.filter(i => pts[i].ok).map(i => pts[i]);
   if (seen.length >= 6) {
@@ -178,6 +197,98 @@ function draw() {
     const size = Math.max((maxX - minX) * 1.7, (maxY - minY) * 1.7, last.h * 4.5);
     box = { x: (minX + maxX) / 2 - size / 2, y: (minY + maxY) / 2 - size / 2, size };
   }
+}
+
+const NAMES = ['Ausholen', 'Treffpunkt', 'Ende'];
+function resetMarks() {
+  marks = [];
+  NAMES.forEach((n, i) => $('m' + i).textContent = n);
+  $('run').disabled = true;
+  $('result').textContent = '';
+}
+NAMES.forEach((n, i) => $('m' + i).onclick = () => {
+  if (busy) return;
+  if (!lastPts) return say('Hier ist kein Skelett. Markiere ein Bild mit Skelett.');
+  marks[i] = { n: frame, box: { ...box }, last: { ...last } };
+  $('m' + i).textContent = n + ': ' + (frame + 1);
+  $('run').disabled = !(marks[0] && marks[1] && marks[2]);
+});
+$('hand').onchange = () => $('result').textContent = '';
+
+const controls = () => document.querySelectorAll('button, select, input');
+$('run').onclick = async () => {
+  if (busy) return;
+  const [a, t, e] = marks.map(m => m.n);
+  if (!(a < t && t < e)) return $('result').textContent = 'Reihenfolge stimmt nicht: Ausholen, dann Treffpunkt, dann Ende.';
+  if (e - a > 90 * fps() / 30) return $('result').textContent = 'Der Abschnitt ist zu lang. Markiere nur einen Schlag.';
+  busy = true;
+  controls().forEach(c => c.disabled = true);
+  $('result').textContent = 'Prüfe …';
+  box = { ...marks[0].box }; last = { ...marks[0].last };
+  const data = new Map();
+  try {
+    for (frame = a; frame <= e; frame++) {
+      $('slider').value = frame;
+      await seek((frame + 0.5) / fps());
+      draw();
+      if (lastPts) data.set(frame, lastPts);
+      await new Promise(r => setTimeout(r));
+    }
+    frame = e;
+    report(data, a, t, e);
+  } catch (err) {
+    $('result').textContent = 'Prüfung abgebrochen: ' + err.message;
+  } finally {
+    busy = false;
+    controls().forEach(c => c.disabled = false);
+  }
+};
+
+function report(data, a, t, e) {
+  const hand = Number($('hand').value);
+  const hipOk = p => p[23].ok && p[24].ok;
+  const torsos = [...data.values()].filter(hipOk)
+    .map(p => Math.hypot(p[11].x + p[12].x - p[23].x - p[24].x, p[11].y + p[12].y - p[23].y - p[24].y) / 2)
+    .sort((x, y) => x - y);
+  const torso = torsos[Math.floor(torsos.length / 2)];
+  const lines = [data.size + ' von ' + (e - a + 1) + ' Bildern mit Skelett.'];
+
+  // Höchster Punkt der Schlaghand nach dem Treffpunkt
+  let top = null, seen = 0;
+  for (let n = t; n <= e; n++) {
+    const p = data.get(n);
+    if (!p || !p[hand].ok) continue;
+    seen++;
+    if (!top || p[hand].y < top.p[hand].y) top = { n, p };
+  }
+  if (!torso || seen < (e - t + 1) * 0.7) {
+    lines.push('Schlaghand: nicht beurteilbar, im Ausschwung fehlen zu viele Bilder.');
+  } else {
+    const forehead = (top.p[2].y + top.p[5].y) / 2 - 0.12 * torso;
+    const over = (forehead - top.p[hand].y) / torso;
+    lines.push('Schlaghand: ' + (over > 0.15
+      ? 'deutlich über der Stirn. Führe den Schwung flacher nach vorne.'
+      : 'höchstens etwa Stirnhöhe. Kriterium erfüllt.') + ' (höchster Punkt in Bild ' + (top.n + 1) + ')');
+  }
+
+  // Hüfte: Ausholen gegen Treffpunkt, notfalls aus einem Nachbarbild
+  const near = n => {
+    for (const d of [0, -1, 1, -2, 2]) {
+      const p = data.get(n + d);
+      if (p && hipOk(p)) return { y: (p[23].y + p[24].y) / 2, guess: d !== 0 };
+    }
+  };
+  const h0 = near(a), h1 = near(t);
+  if (!torso || !h0 || !h1) {
+    lines.push('Hüfte: nicht beurteilbar.');
+  } else {
+    const rise = (h0.y - h1.y) / torso;
+    lines.push('Hüfte: steigt bis zum Treffpunkt um ' + Math.round(rise * 100) + ' % der Rumpflänge. ' +
+      (rise > 0.1 ? 'Du richtest dich auf, bleib tiefer.' : 'Du bleibst tief. Kriterium erfüllt.') +
+      (h0.guess || h1.guess ? ' (aus Nachbarbild geschätzt)' : ''));
+  }
+  lines.push('Grobe Messung aus einer Kamera. Die Grenzwerte sind vorläufig.');
+  $('result').replaceChildren(...lines.map(l => Object.assign(document.createElement('p'), { textContent: l })));
 }
 </script>
 </body>
