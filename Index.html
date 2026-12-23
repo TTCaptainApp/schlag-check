@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Schlag-Check Test</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f6f8;--fg:#10202c;--acc:#c8231d;--line:#b8c4cc}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1c27;--fg:#e8eef2;--acc:#ff6b5e;--line:#34495a}}
+body{margin:0;padding:12px;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,sans-serif}
+h1{font-size:20px;margin:0 0 8px}
+canvas{display:block;max-width:100%;max-height:65vh;margin:8px auto;touch-action:manipulation}
+.row{display:flex;gap:8px;align-items:center;margin:8px 0}
+button{flex:1;padding:14px;font-size:16px;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--fg)}
+input[type=range]{width:100%}
+select{font-size:16px;padding:6px}
+#status{border-left:4px solid var(--acc);padding-left:8px}
+</style>
+</head>
+<body>
+<h1>Schlag-Check Test</h1>
+<input type="file" id="file" accept="video/*">
+<p id="status">Lade Körpererkennung …</p>
+<canvas id="view" width="1" height="1"></canvas>
+<input type="range" id="slider" min="0" max="0" value="0" aria-label="Position im Video">
+<div class="row">
+  <button id="b5">5 zurück</button>
+  <button id="b1">1 zurück</button>
+  <button id="f1">1 vor</button>
+  <button id="f5">5 vor</button>
+</div>
+<div class="row">
+  <label for="fps">Bilder pro Sekunde der Datei</label>
+  <select id="fps"><option>30</option><option>60</option><option>120</option><option>240</option></select>
+</div>
+<video id="video" muted playsinline preload="auto" style="display:none"></video>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const video = $('video'), view = $('view'), ctx = view.getContext('2d');
+const crop = document.createElement('canvas'); crop.width = crop.height = 640;
+const cctx = crop.getContext('2d');
+const BASE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
+const BONES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
+
+let detector = null, box = null, frame = 0, wanted = null, busy = false;
+const say = t => $('status').textContent = t;
+
+try {
+  const { FilesetResolver, PoseLandmarker } = await import(BASE + '/vision_bundle.mjs');
+  const files = await FilesetResolver.forVisionTasks(BASE + '/wasm');
+  detector = await PoseLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: MODEL }, runningMode: 'IMAGE', numPoses: 1
+  });
+  say('Bereit. Wähle ein Video.');
+  if (video.readyState >= 2) show(frame);
+} catch (e) {
+  say('Körpererkennung konnte nicht geladen werden: ' + e.message);
+}
+
+$('file').onchange = e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  if (video.src) URL.revokeObjectURL(video.src);
+  box = null; frame = 0;
+  video.src = URL.createObjectURL(f);
+  video.load();
+};
+video.onerror = () => say('Dieses Video kann der Browser nicht öffnen.');
+video.onloadeddata = () => {
+  view.width = video.videoWidth; view.height = video.videoHeight;
+  setMax(); show(0);
+};
+
+const fps = () => Number($('fps').value);
+function setMax() {
+  $('slider').max = Math.max(0, Math.floor(video.duration * fps()) - 1);
+}
+$('fps').onchange = () => { if (video.duration) { setMax(); show(0); } };
+$('slider').oninput = e => show(Number(e.target.value));
+for (const [id, step] of [['b5',-5],['b1',-1],['f1',1],['f5',5]]) {
+  $(id).onclick = () => show(frame + step);
+}
+
+view.onclick = e => {
+  if (!video.videoWidth) return;
+  const r = view.getBoundingClientRect();
+  const x = (e.clientX - r.left) / r.width * view.width;
+  const y = (e.clientY - r.top) / r.height * view.height;
+  const size = Math.max(view.width, view.height) * 0.4;
+  box = { x: x - size / 2, y: y - size / 2, size };
+  show(frame);
+};
+
+function seek(t) {
+  return new Promise(done => {
+    if (Math.abs(video.currentTime - t) < 0.0005) return done();
+    video.addEventListener('seeked', done, { once: true });
+    video.currentTime = t;
+  });
+}
+
+async function show(n) {
+  if (!video.duration) return;
+  wanted = Math.min(Math.max(n, 0), Number($('slider').max));
+  if (busy) return;
+  busy = true;
+  while (wanted !== null) {
+    frame = wanted; wanted = null;
+    $('slider').value = frame;
+    await seek((frame + 0.5) / fps());
+    draw();
+  }
+  busy = false;
+}
+
+function draw() {
+  ctx.drawImage(video, 0, 0, view.width, view.height);
+  const info = 'Bild ' + (frame + 1) + '. ';
+  if (!detector) return;
+  if (!box) return say(info + 'Tippe auf den Oberkörper des Spielers.');
+
+  cctx.fillStyle = '#000';
+  cctx.fillRect(0, 0, 640, 640);
+  const k = 640 / box.size;
+  cctx.drawImage(video, -box.x * k, -box.y * k, view.width * k, view.height * k);
+  const pose = detector.detect(crop).landmarks[0];
+  if (!pose) return say(info + 'Niemand erkannt. Tippe den Spieler neu an.');
+
+  const pts = pose.map(p => ({
+    x: box.x + p.x * box.size, y: box.y + p.y * box.size, ok: (p.visibility ?? 1) > 0.5
+  }));
+  const w = Math.max(3, view.width / 250);
+  ctx.lineWidth = w; ctx.strokeStyle = '#ffe600'; ctx.fillStyle = '#ff2d55';
+  for (const [a, b] of BONES) {
+    if (!pts[a].ok || !pts[b].ok) continue;
+    ctx.beginPath(); ctx.moveTo(pts[a].x, pts[a].y); ctx.lineTo(pts[b].x, pts[b].y); ctx.stroke();
+  }
+  const joints = [...new Set(BONES.flat())];
+  for (const i of joints) {
+    if (!pts[i].ok) continue;
+    ctx.beginPath(); ctx.arc(pts[i].x, pts[i].y, w * 1.3, 0, 7); ctx.fill();
+  }
+  say(info + joints.filter(i => pts[i].ok).length + ' von 12 Gelenken erkannt.');
+
+  // Ausschnitt folgt dem Spieler
+  const seen = joints.filter(i => pts[i].ok).map(i => pts[i]);
+  if (seen.length >= 6) {
+    const xs = seen.map(p => p.x), ys = seen.map(p => p.y);
+    const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+    const size = Math.max((maxX - minX) * 1.7, (maxY - minY) * 1.7, box.size * 0.8);
+    box = { x: (minX + maxX) / 2 - size / 2, y: (minY + maxY) / 2 - size / 2, size };
+  }
+}
+</script>
+</body>
+</html>
+ 
